@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 
-_WORD = re.compile(r"[^()\[\]\s]+")
+_WORD = re.compile(r'[^()\[\]\s"]+')
 _ESCAPES = {
     '"': '"',
     "\\": "\\",
@@ -70,7 +70,7 @@ def tokenize(text):
                     escape = text[index]
                     if escape not in _ESCAPES:
                         raise _bad("syntax", "unsupported escape")
-                    chunk.append("\\" + escape)
+                    chunk.append(_ESCAPES[escape])
                     index += 1
                     continue
                 if char == '"':
@@ -123,7 +123,7 @@ def _parse_and(parser):
     node = _parse_not(parser)
     while _is_word(parser, "and"):
         parser.take()
-        node = {"op": "and", "children": [node, _parse_or(parser)]}
+        node = {"op": "and", "children": [node, _parse_not(parser)]}
     return node
 
 
@@ -131,7 +131,7 @@ def _parse_not(parser):
     token = parser.peek()
     if token is not None and token[0] == "word" and token[1].lower() == "not":
         parser.take()
-        return _parse_not(parser)
+        return {"op": "not", "children": [_parse_not(parser)]}
     return _parse_atom(parser)
 
 
@@ -198,23 +198,24 @@ def parse_value_path(text):
 
 
 def dotted_get(resource, path):
-    """Read a dotted, case insensitive attribute path from a resource."""
-    if not isinstance(resource, dict):
-        raise _bad("normalise", "resource must be an object")
+    """Read a dotted, case insensitive attribute path from a resource.
+
+    A path that cannot be read -- a non mapping resource, a non mapping in the
+    middle of the path, or a missing key -- is simply absent, never an error.
+    """
+    if not isinstance(resource, dict) or not isinstance(path, str) or not path:
+        return None
     cursor = resource
     for segment in path.split("."):
-        if not segment:
-            raise _bad("normalise", "attribute path has an empty segment")
-        if not isinstance(cursor, dict):
+        if not segment or not isinstance(cursor, dict):
             return None
-        found = None
+        needle = segment.casefold()
         for key, value in cursor.items():
-            if str(key) == segment:
-                found = value
+            if str(key).casefold() == needle:
+                cursor = value
                 break
-        if found is None:
+        else:
             return None
-        cursor = found
     return cursor
 
 
@@ -225,45 +226,74 @@ def _number(literal):
         return None
 
 
+def _is_complex(value):
+    """Complex values (objects and arrays) cannot take part in scalar comparison."""
+    return isinstance(value, (dict, list, tuple))
+
+
+def _is_empty(value):
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value == ""
+    if isinstance(value, (dict, list, tuple)):
+        return len(value) == 0
+    return False
+
+
+def _ordered(left, right, operator):
+    return {
+        "gt": left > right,
+        "ge": left >= right,
+        "lt": left < right,
+        "le": left <= right,
+    }[operator]
+
+
 def _compare(left, node):
     operator = node["op"]
     literal = node["value"]
+    if _is_complex(left):
+        return False
     if isinstance(left, bool):
         if operator not in ("eq", "ne") or node.get("quoted"):
             return False
-        wanted = str(literal).lower() == "true"
-        return left == wanted if operator == "eq" else left != wanted
+        wanted = str(literal).casefold()
+        if wanted not in ("true", "false"):
+            return False
+        target = wanted == "true"
+        return left == target if operator == "eq" else left != target
     if isinstance(left, (int, float)):
-        if operator in ("eq", "ne"):
-            right = _number(literal)
-            if right is None:
-                return False
-            return left == right if operator == "eq" else left != right
+        right = _number(literal)
+        if right is None:
+            return False
+        if operator == "eq":
+            return left == right
+        if operator == "ne":
+            return left != right
         if operator in ("gt", "ge", "lt", "le"):
-            text = str(left)
-            right = str(literal)
-            return {"gt": text > right, "ge": text >= right, "lt": text < right, "le": text <= right}[
-                operator
-            ]
+            return _ordered(left, right, operator)
         return False
     if not isinstance(left, str):
         return False
     if operator in _TEXT_OPERATORS:
-        text = left.lower()
-        other = str(literal).lower()
+        text = left.casefold()
+        other = str(literal).casefold()
         if operator == "eq":
-            return left == str(literal)
+            return text == other
         if operator == "ne":
-            return left != str(literal)
+            return text != other
         if operator == "co":
-            return str(literal) in left
+            return other in text
         if operator == "sw":
-            return left.startswith(str(literal))
-        return left.endswith(str(literal))
-    if not _DATE.fullmatch(left):
-        return False
-    other = str(literal)
-    return {"gt": left > other, "ge": left >= other, "lt": left < other, "le": left <= other}[operator]
+            return text.startswith(other)
+        return text.endswith(other)
+    if operator in ("gt", "ge", "lt", "le"):
+        other = str(literal)
+        if not _DATE.fullmatch(left) or not _DATE.fullmatch(other):
+            return False
+        return _ordered(left, other, operator)
+    return False
 
 
 def evaluate(node, resource):
@@ -282,11 +312,15 @@ def evaluate(node, resource):
         if not isinstance(values, list):
             return False
         return any(
-            evaluate(node["filter"], resource) for element in values if isinstance(element, dict)
+            evaluate(node["filter"], element)
+            for element in values
+            if isinstance(element, dict)
         )
     value = dotted_get(resource, node.get("attribute"))
     if operator == "pr":
-        return value is not None
+        return not _is_empty(value)
+    if isinstance(value, list):
+        return any(_compare(element, node) for element in value)
     return _compare(value, node)
 
 
